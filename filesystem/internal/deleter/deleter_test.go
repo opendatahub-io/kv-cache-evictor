@@ -454,34 +454,132 @@ func TestModelName(t *testing.T) {
 	}
 }
 
-func TestFlushDisablesEventsAfterMetadataRetries(t *testing.T) {
-	originalRetryDelay := metadataRetryDelay
-	metadataRetryDelay = 0
-	t.Cleanup(func() { metadataRetryDelay = originalRetryDelay })
-
-	root := t.TempDir()
-	bucket := filepath.Join(root, "cache", "model_r0", "abc", "de_g0")
+// writeCacheFile creates a block file under <cache>/<rankDir>/abc/de_g0 and
+// returns its path.
+func writeCacheFile(t *testing.T, cachePath, rankDir, name string) string {
+	t.Helper()
+	bucket := filepath.Join(cachePath, rankDir, "abc", "de_g0")
 	if err := os.MkdirAll(bucket, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	filePath := filepath.Join(bucket, "0000000000000001.bin")
-	if err := os.WriteFile(filePath, []byte("cache"), 0o600); err != nil {
+	path := filepath.Join(bucket, name)
+	if err := os.WriteFile(path, []byte("cache"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return path
+}
+
+func writeModelConfig(t *testing.T, cachePath, modelDir, modelName string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(cachePath, modelDir), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(`{"model_name":"` + modelName + `"}`)
+	if err := os.WriteFile(filepath.Join(cachePath, modelDir, "config.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setMetadataDelays(t *testing.T, retry, recheck time.Duration) {
+	t.Helper()
+	originalRetry, originalRecheck := metadataRetryDelay, metadataRecheckDelay
+	metadataRetryDelay, metadataRecheckDelay = retry, recheck
+	t.Cleanup(func() { metadataRetryDelay, metadataRecheckDelay = originalRetry, originalRecheck })
+}
+
+func TestFlushKeepsOtherModelsEventsWhenOneConfigIsMissing(t *testing.T) {
+	setMetadataDelays(t, 0, time.Hour)
+
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	writeModelConfig(t, cachePath, "model-a_digest", "model-a")
+	missing := writeCacheFile(t, cachePath, "model-b_digest_r0", "0000000000000001.bin")
+	first := writeCacheFile(t, cachePath, "model-a_digest_r0", "0000000000000002.bin")
 
 	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
 	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
 	deleter, _ := newTestDeleter(cfg, publisher)
-	deleter.flush(context.Background(), []string{filePath}, make(chan string, 1), slog.New(slog.DiscardHandler))
+	logger := slog.New(slog.DiscardHandler)
+	deleter.flush(context.Background(), []string{missing, first}, make(chan string, 2), logger)
 
-	if _, err := os.Stat(filePath); !os.IsNotExist(err) {
-		t.Fatalf("file still exists after deletion: %v", err)
+	for _, path := range []string{missing, first} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("file %s still exists after deletion: %v", path, err)
+		}
 	}
-	if deleter.publisher != nil {
-		t.Fatal("publisher remains enabled after metadata retries failed")
+	if got := publisher.hashes["model-a"]; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("model-a hashes after first batch = %v, want [2]", got)
 	}
+	if len(publisher.hashes) != 1 {
+		t.Fatalf("published hashes = %v, want only model-a", publisher.hashes)
+	}
+
+	// The later batch must not wait on model-b's config.json again before its
+	// recheck is due, and model-a must still get its events.
+	setMetadataDelays(t, time.Hour, time.Hour)
+	secondMissing := writeCacheFile(t, cachePath, "model-b_digest_r0", "0000000000000003.bin")
+	second := writeCacheFile(t, cachePath, "model-a_digest_r0", "0000000000000004.bin")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	deleter.flush(ctx, []string{secondMissing, second}, make(chan string, 2), logger)
+
+	if ctx.Err() != nil {
+		t.Fatal("second batch waited for model-b's config.json retries")
+	}
+	if got := publisher.hashes["model-a"]; len(got) != 2 || got[1] != 4 {
+		t.Fatalf("model-a hashes after second batch = %v, want [2 4]", got)
+	}
+	if _, ok := publisher.hashes["model-b"]; ok {
+		t.Fatalf("published model-b hashes without its config.json: %v", publisher.hashes["model-b"])
+	}
+}
+
+func TestFlushResumesModelEventsOnceConfigIsReadable(t *testing.T) {
+	setMetadataDelays(t, 0, 0)
+
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	first := writeCacheFile(t, cachePath, "model_digest_r0", "0000000000000001.bin")
+
+	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
+	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
+	deleter, _ := newTestDeleter(cfg, publisher)
+	logger := slog.New(slog.DiscardHandler)
+	deleter.flush(context.Background(), []string{first}, make(chan string, 1), logger)
 	if len(publisher.hashes) != 0 {
-		t.Fatalf("published hashes = %v, want none", publisher.hashes)
+		t.Fatalf("published hashes = %v, want none before config.json exists", publisher.hashes)
+	}
+
+	writeModelConfig(t, cachePath, "model_digest", "test-model")
+	second := writeCacheFile(t, cachePath, "model_digest_r0", "0000000000000002.bin")
+	deleter.flush(context.Background(), []string{second}, make(chan string, 1), logger)
+
+	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("test-model hashes = %v, want [2]", got)
+	}
+}
+
+func TestFlushDoesNotWaitForConfigOutsideRankDirectory(t *testing.T) {
+	setMetadataDelays(t, time.Hour, time.Hour)
+
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	writeModelConfig(t, cachePath, "model_digest", "test-model")
+	outside := writeCacheFile(t, cachePath, "not-a-rank-dir", "0000000000000001.bin")
+	inside := writeCacheFile(t, cachePath, "model_digest_r0", "0000000000000002.bin")
+
+	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
+	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
+	deleter, _ := newTestDeleter(cfg, publisher)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	deleter.flush(ctx, []string{outside, inside}, make(chan string, 2), slog.New(slog.DiscardHandler))
+
+	if ctx.Err() != nil {
+		t.Fatal("flush waited for a config.json that a path outside a rank directory cannot have")
+	}
+	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("test-model hashes = %v, want [2]", got)
 	}
 }
 

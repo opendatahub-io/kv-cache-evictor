@@ -23,23 +23,33 @@ const (
 	partialBatchTimeout     = 5 * time.Second
 	modelMetadataRetryDelay = 5 * time.Second
 	modelMetadataRetryCount = 3
+	// modelMetadataRecheckInterval is how long a model whose config.json could
+	// not be read is skipped before the deleter reads its config.json again.
+	modelMetadataRecheckInterval = 30 * time.Second
 )
 
-var metadataRetryDelay = modelMetadataRetryDelay
+var (
+	metadataRetryDelay   = modelMetadataRetryDelay
+	metadataRecheckDelay = modelMetadataRecheckInterval
+)
 
 type EventPublisher interface {
 	PublishBlocksRemoved(ctx context.Context, blockHashes []uint64, modelName string) error
 }
 
 type Deleter struct {
-	cfg          *config.Config
-	cachePath    string
-	publisher    EventPublisher
-	modelNames   sync.Map
-	limiter      *DeletionLimiter
-	pendingPaths *pending.Paths
-	filesDeleted atomic.Uint64
-	bytesFreed   atomic.Int64
+	cfg        *config.Config
+	cachePath  string
+	publisher  EventPublisher
+	modelNames sync.Map
+	// modelNameMisses maps a model directory whose config.json could not be
+	// read to the time its config.json may be read again. Only the events of
+	// that model are skipped until then.
+	modelNameMisses sync.Map
+	limiter         *DeletionLimiter
+	pendingPaths    *pending.Paths
+	filesDeleted    atomic.Uint64
+	bytesFreed      atomic.Int64
 }
 
 func New(cfg *config.Config, publisher EventPublisher, pendingPaths *pending.Paths) *Deleter {
@@ -468,19 +478,47 @@ func (d *Deleter) modelConfigPath(path string) (string, bool) {
 }
 
 func (d *Deleter) modelNameWithRetry(ctx context.Context, path string, logger *slog.Logger) (string, bool) {
-	configPath, _ := d.modelConfigPath(path)
-	for attempt := 0; attempt <= modelMetadataRetryCount; attempt++ {
+	configPath, ok := d.modelConfigPath(path)
+	if !ok {
+		// The path is not under a <model>_r<rank> directory, so there is no
+		// config.json to wait for.
+		return "", false
+	}
+	baseDir := filepath.Dir(configPath)
+
+	// A model whose config.json already failed its retries is read once more
+	// per recheck interval, without waiting, so its files do not stall the
+	// batch and the other models keep their events.
+	retries := modelMetadataRetryCount
+	if value, missed := d.modelNameMisses.Load(baseDir); missed {
+		if recheckAt, ok := value.(time.Time); ok && time.Now().Before(recheckAt) {
+			return "", false
+		}
+		retries = 0
+	}
+
+	for attempt := 0; attempt <= retries; attempt++ {
 		if modelName, ok := d.modelName(path); ok {
+			if _, missed := d.modelNameMisses.LoadAndDelete(baseDir); missed {
+				logger.Info(
+					"Resuming storage events for model; config.json is readable again",
+					slog.String("configFile", configPath),
+					slog.String("model", modelName),
+				)
+			}
 			return modelName, true
 		}
-		if attempt == modelMetadataRetryCount {
-			logger.Error(
-				"Disabling storage event publishing because config.json is unavailable",
-				slog.String("configFile", configPath),
-				slog.String("cacheFile", path),
-				slog.Int("retries", modelMetadataRetryCount),
-			)
-			d.publisher = nil
+		if attempt == retries {
+			_, missedBefore := d.modelNameMisses.Swap(baseDir, time.Now().Add(metadataRecheckDelay))
+			if !missedBefore {
+				logger.Error(
+					"Skipping storage events for model because config.json is unavailable",
+					slog.String("configFile", configPath),
+					slog.String("cacheFile", path),
+					slog.Int("retries", retries),
+					slog.Duration("recheckInterval", metadataRecheckDelay),
+				)
+			}
 			return "", false
 		}
 
