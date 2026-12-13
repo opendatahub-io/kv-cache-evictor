@@ -63,11 +63,11 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	defer cancel()
 
 	fileQueue := make(chan string, cfg.FileQueueMaxSize)
-	// folderQueue stays nil when directory cleanup is disabled. Crawlers and
-	// the deleter then skip empty directories instead of filling a queue
-	// that nobody reads.
+	// A nil folderQueue disables directory cleanup, including during dry runs.
+	// The crawler and deleter skip enqueueing when the queue is nil.
+	// The folder cleaner starts only when the queue is initialized.
 	var folderQueue chan string
-	if cfg.EnableDirCleanup {
+	if cfg.EnableDirCleanup && !cfg.DryRun {
 		folderQueue = make(chan string, cfg.FileQueueMaxSize)
 	}
 	deletionActive := &atomic.Bool{}
@@ -103,7 +103,7 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 			Run(ctx, deletionActive, fileQueue, folderQueue, logger)
 	})
 
-	if cfg.EnableDirCleanup {
+	if folderQueue != nil {
 		startSupervisedWorker(runCtx, &workers, logger, "folder cleaner", func(ctx context.Context) error {
 			return cleaner.Run(ctx, cachePath, folderQueue, logger)
 		})
